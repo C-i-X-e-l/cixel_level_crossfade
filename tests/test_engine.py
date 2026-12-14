@@ -77,6 +77,31 @@ def test_gap_killer_rise_protects_soft_audible_intro() -> None:
     assert trim_sec == 0.0
 
 
+def test_gap_killer_rise_keeps_soft_intro_before_loud_hit() -> None:
+    """A -30 dBFS intro before a full-level hit is music, not silence, and must not be trimmed."""
+    cfg = CrossfadeConfig.from_preset("radio")
+    head = np.concatenate(
+        [_silence(0.5), _sine(3.0, amp=db_to_linear(-30.0)), _sine(3.0, amp=db_to_linear(-1.0))],
+        axis=0,
+    )
+    trim_sec, _ = analyze_incoming_head(head, SR, cfg)
+    # Only the 0.5 s of real silence goes (minus the smooth_ms pre-roll)
+    assert 0.45 <= trim_sec <= 0.5
+    # Same answer when only the first second of the track has been buffered
+    partial_sec, _ = analyze_incoming_head(head[:SR], SR, cfg)
+    assert partial_sec == pytest.approx(trim_sec, abs=0.01)
+
+
+def test_gap_killer_rise_still_skips_short_noise_blip() -> None:
+    """A brief click before the music doesn't count as an intro."""
+    cfg = CrossfadeConfig.from_preset("radio")
+    head = np.concatenate(
+        [_sine(0.05, amp=db_to_linear(-35.0)), _silence(1.0), _sine(3.0, amp=0.5)], axis=0
+    )
+    trim_sec, _ = analyze_incoming_head(head, SR, cfg)
+    assert 1.0 <= trim_sec <= 1.05
+
+
 def test_cold_ending_does_not_step_on_track() -> None:
     """Loud cold ending followed by trailing silence -> near-zero overlap (no stepping on vocals!)."""
     cfg = CrossfadeConfig.from_preset("radio")

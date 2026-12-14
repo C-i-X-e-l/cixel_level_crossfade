@@ -149,6 +149,34 @@ def detect_trailing_silence_cut(
     return 0
 
 
+# Content above this level that lasts at least this long before the first loud hit is
+# treated as part of the intro and never trimmed by Gap Killer Rise.
+_INTRO_GUARD_FLOOR_DB = -50.0
+_INTRO_GUARD_MIN_MS = 250.0
+
+
+def _first_sustained_frame(
+    peaks: npt.NDArray[np.float32], floor: float, min_frames: int
+) -> int | None:
+    """
+    Return the start of the first run that stays above ``floor`` for ``min_frames``.
+
+    Uses ~10 ms peak blocks so waveform zero-crossings and short dips don't break a run.
+    """
+    block = max(1, min_frames // 25)  # ~10 ms at the 250 ms default
+    n_blocks = peaks.shape[0] // block
+    if n_blocks == 0:
+        return None
+    block_peaks = peaks[: n_blocks * block].reshape(n_blocks, block).max(axis=1)
+    need = max(1, math.ceil(min_frames / block))
+    run = 0
+    for i, loud in enumerate(block_peaks >= floor):
+        run = run + 1 if loud else 0
+        if run >= need:
+            return (i - need + 1) * block
+    return None
+
+
 def analyze_incoming_head(
     head_samples: npt.NDArray[np.float32],
     sample_rate: int,
@@ -192,6 +220,19 @@ def analyze_incoming_head(
         return 0.0, head_peak_db
 
     first_audible = int(above[0])
+
+    # Intro guard: a soft intro (guitar, pad, piano) can sit below the threshold and then
+    # get mistaken for silence once a loud first hit raises it. If anything before the
+    # first hit stays above the true-silence floor for long enough, it is music: stop the
+    # trim where that sustained content begins.
+    guard_frames = max(1, int(round(sample_rate * (_INTRO_GUARD_MIN_MS / 1000.0))))
+    if first_audible >= guard_frames:
+        sustained = _first_sustained_frame(
+            peaks[:first_audible], db_to_linear(_INTRO_GUARD_FLOOR_DB), guard_frames
+        )
+        if sustained is not None:
+            first_audible = sustained
+
     # Step back by smooth_ms so the micro-ramp lands cleanly right before the first transient
     pre_roll = int(round(sample_rate * (cfg.smooth_ms / 1000.0)))
     cut_frame = max(0, first_audible - pre_roll)
