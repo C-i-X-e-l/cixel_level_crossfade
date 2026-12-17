@@ -18,8 +18,8 @@ from .engine import (
     apply_micro_ramp_out,
     build_fade_in_curve,
     build_fade_out_curve,
-    mix_overlap_slice,
     plan_transition,
+    soft_limit,
 )
 from .ma_config import config_from_mass
 from .pcm import decode_pcm, encode_pcm, frame_size_bytes
@@ -135,7 +135,7 @@ async def _peek_incoming_head(
         return 0.0, 0.0
 
     try:
-        head_arr = decode_pcm(raw_chunks, fmt_token, channels)
+        head_arr = decode_pcm(raw_chunks, fmt_token, channels, copy=False)
     except Exception as err:
         logger.debug("cixel_level_crossfade: decoding incoming head failed (%s)", err)
         return 0.0, 0.0
@@ -270,21 +270,42 @@ class CixelLevelCrossFade(_MABaseFade):  # type: ignore[misc]
                 yield out_chunk
             return
 
-        # Overlap active: emit PRE completely bit-for-bit untouched
+        # Overlap active: emit PRE completely bit-for-bit untouched without copying the full tail
         if pre_bytes > 0:
-            for pcm_slice in _ma_iter_pcm_slices(fade_out_part[:pre_bytes], pcm_format, 1000):
-                yield pcm_slice
+            slice_bytes = max(fsize, (pcm_format.pcm_sample_size // fsize) * fsize)
+            for off in range(0, pre_bytes, slice_bytes):
+                yield fade_out_part[off : min(pre_bytes, off + slice_bytes)]
 
-        # 2. Decode outgoing overlap window and precompute asymmetric gain envelopes
-        out_overlap = decode_pcm(fade_out_part[pre_bytes : pre_bytes + overlap_bytes], fmt_token, channels)
-        actual_overlap_frames = out_overlap.shape[0]
-        g_out = build_fade_out_curve(actual_overlap_frames, cfg, sample_rate)
-        g_in = build_fade_in_curve(
-            actual_overlap_frames,
-            cfg,
-            sample_rate,
-            apply_cut_smoothing=(plan.fadein_trim_frames > 0),
+        # 2. Pre-fade outgoing overlap window in place and compute only non-unity incoming gain prefix
+        out_overlap = decode_pcm(
+            memoryview(fade_out_part)[pre_bytes : pre_bytes + overlap_bytes],
+            fmt_token,
+            channels,
+            copy=True,
         )
+        actual_overlap_frames = int(out_overlap.shape[0])
+        g_out = build_fade_out_curve(actual_overlap_frames, cfg, sample_rate)
+        out_overlap *= g_out[:, np.newaxis]
+
+        frac = min(1.0, max(0.0, cfg.fade_in_time_pct / 100.0))
+        fade_frames = int(round(actual_overlap_frames * frac))
+        if fade_frames <= 1:
+            if plan.fadein_trim_frames > 0 and cfg.smooth_ms > 0.0:
+                smooth_n = min(
+                    actual_overlap_frames,
+                    max(1, int(round(sample_rate * (cfg.smooth_ms / 1000.0)))),
+                )
+                g_in_prefix: np.ndarray | None = np.linspace(0.0, 1.0, smooth_n, dtype=np.float32)
+            else:
+                g_in_prefix = None
+        else:
+            g_in_prefix = build_fade_in_curve(
+                actual_overlap_frames,
+                cfg,
+                sample_rate,
+                apply_cut_smoothing=(plan.fadein_trim_frames > 0),
+            )[:fade_frames]
+        g_in_len = 0 if g_in_prefix is None else int(g_in_prefix.shape[0])
 
         # 3. Stream incoming audio, discarding leading silence and blending overlap chunks live
         trim_remaining = trim_in_bytes
@@ -310,36 +331,63 @@ class CixelLevelCrossFade(_MABaseFade):  # type: ignore[misc]
                 data = data[trim_remaining:]
                 trim_remaining = 0
 
-            # Blend overlap frames as they arrive
+            # Blend overlap frames as they arrive (in-place into pre-faded out_overlap)
             if ov_pos < actual_overlap_frames:
-                pending.extend(data)
-                avail_frames = len(pending) // fsize
-                if avail_frames == 0:
-                    continue
-                take_frames = min(avail_frames, actual_overlap_frames - ov_pos)
-                take_bytes = take_frames * fsize
-                in_slice = decode_pcm(memoryview(pending)[:take_bytes], fmt_token, channels)
-                del pending[:take_bytes]
+                if pending:
+                    pending.extend(data)
+                    avail_frames = len(pending) // fsize
+                    if avail_frames == 0:
+                        continue
+                    take_frames = min(avail_frames, actual_overlap_frames - ov_pos)
+                    take_bytes = take_frames * fsize
+                    in_raw = bytes(pending[:take_bytes])
+                    del pending[:take_bytes]
+                    in_slice = decode_pcm(in_raw, fmt_token, channels, copy=False)
+                    trailing: memoryview | None = None
+                else:
+                    avail_frames = len(data) // fsize
+                    if avail_frames == 0:
+                        pending.extend(data)
+                        continue
+                    take_frames = min(avail_frames, actual_overlap_frames - ov_pos)
+                    take_bytes = take_frames * fsize
+                    in_slice = decode_pcm(data[:take_bytes], fmt_token, channels, copy=False)
+                    trailing = data[take_bytes:] if take_bytes < len(data) else None
 
-                mixed = mix_overlap_slice(
-                    out_overlap[ov_pos : ov_pos + take_frames],
-                    in_slice,
-                    g_out[ov_pos : ov_pos + take_frames],
-                    g_in[ov_pos : ov_pos + take_frames],
-                    use_soft_clip=cfg.soft_clip,
-                )
+                out_sl = out_overlap[ov_pos : ov_pos + take_frames]
+                if g_in_prefix is None or ov_pos >= g_in_len:
+                    out_sl += in_slice
+                else:
+                    g_sl = g_in_prefix[ov_pos : min(g_in_len, ov_pos + take_frames)]
+                    if g_sl.shape[0] < in_slice.shape[0]:
+                        k = int(g_sl.shape[0])
+                        out_sl[:k] += in_slice[:k] * g_sl[:, np.newaxis]
+                        out_sl[k:] += in_slice[k:]
+                    else:
+                        out_sl += in_slice * g_sl[:, np.newaxis]
+                if cfg.soft_clip:
+                    soft_limit(out_sl, in_place=True)
                 ov_pos += take_frames
-                yield encode_pcm(mixed, fmt_token)
+                yield encode_pcm(out_sl, fmt_token)
 
                 # Once overlap completes, flush any residual POST bytes immediately
-                if ov_pos >= actual_overlap_frames and pending:
+                if trailing is not None:
+                    if ov_pos >= actual_overlap_frames:
+                        rem_bytes = (len(trailing) // fsize) * fsize
+                        if rem_bytes > 0:
+                            yield bytes(trailing[:rem_bytes])
+                        if rem_bytes < len(trailing):
+                            pending.extend(trailing[rem_bytes:])
+                    else:
+                        pending.extend(trailing)
+                elif ov_pos >= actual_overlap_frames and pending:
                     rem_frames = len(pending) // fsize
                     if rem_frames > 0:
                         rem_bytes = rem_frames * fsize
                         yield bytes(pending[:rem_bytes])
                         del pending[:rem_bytes]
             else:
-                # POST region: pass through untouched
+                # POST region: pass through untouched with zero copy when chunk is whole
                 if pending:
                     pending.extend(data)
                     rem_frames = len(pending) // fsize
@@ -347,13 +395,14 @@ class CixelLevelCrossFade(_MABaseFade):  # type: ignore[misc]
                         rem_bytes = rem_frames * fsize
                         yield bytes(pending[:rem_bytes])
                         del pending[:rem_bytes]
+                elif len(data) == len(chunk):
+                    yield chunk
                 else:
                     yield bytes(data)
 
-        # If incoming track ended early mid-overlap, finish fading out Track A cleanly
+        # If incoming track ended early mid-overlap, emit remaining pre-faded Track A audio
         if ov_pos < actual_overlap_frames:
-            tail_out = out_overlap[ov_pos:] * g_out[ov_pos:, np.newaxis]
-            yield encode_pcm(tail_out.astype(np.float32), fmt_token)
+            yield encode_pcm(out_overlap[ov_pos:], fmt_token)
 
         if pending:
             rem_frames = len(pending) // fsize
@@ -411,6 +460,8 @@ class CixelLevelCrossFade(_MABaseFade):  # type: ignore[misc]
                 smooth_bytes_needed = 0
                 if rest:
                     yield rest
+            elif len(data) == len(chunk):
+                yield chunk
             else:
                 yield bytes(data)
 
@@ -455,7 +506,7 @@ async def build_cixel_level_crossfade(
         sample_rate = int(pcm_format.sample_rate)
         fsize = frame_size_bytes(fmt_token, channels)
 
-        tail_samples = decode_pcm(fade_out_data, fmt_token, channels)
+        tail_samples = decode_pcm(fade_out_data, fmt_token, channels, copy=False)
         fadein_trim_sec, in_peak_db = await _peek_incoming_head(fade_in_streamdetails, cfg, logger)
 
         # Cap max_overlap_sec by the held-back tail buffer length as well as user config

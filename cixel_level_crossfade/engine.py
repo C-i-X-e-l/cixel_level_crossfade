@@ -59,6 +59,13 @@ class CixelTransitionPlan:
         return self.fadein_trim_frames / self.sample_rate
 
 
+def _array_peak(samples: npt.NDArray[np.float32]) -> float:
+    """Global maximum absolute amplitude with zero temporary allocations."""
+    if samples.size == 0:
+        return 0.0
+    return max(-float(samples.min()), float(samples.max()))
+
+
 def _mono_abs_peak(samples: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     """Per-frame max absolute amplitude across channels."""
     if samples.ndim == 1:
@@ -72,26 +79,48 @@ def _windowed_rms(
     hop_frames: int,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]:
     """
-    Compute sliding RMS envelope across frames using cumulative sums (O(N), exact).
+    Compute sliding RMS envelope in O(N) using hop-block energy accumulation.
 
     Returns ``(rms_values, window_center_frame_indices)``.
     """
-    n_frames = samples.shape[0]
+    n_frames = int(samples.shape[0])
     if n_frames == 0:
         return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int64)
 
-    # Mean squared energy across channels per frame
-    if samples.ndim == 1:
-        sq = samples.astype(np.float64) ** 2
-    else:
-        sq = np.mean(samples.astype(np.float64) ** 2, axis=1)
-
     win = max(1, min(window_frames, n_frames))
     hop = max(1, hop_frames)
+    channels = 1 if samples.ndim == 1 else int(samples.shape[1])
+
+    if win % hop == 0 and n_frames >= win:
+        k = win // hop
+        n_hops = n_frames // hop
+        block_width = hop * channels
+        blocks = samples[: n_hops * hop].reshape(n_hops, block_width)
+        hop_energy = np.einsum("ij,ij->i", blocks, blocks).astype(np.float64)
+        csum = np.empty(n_hops + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(hop_energy, out=csum[1:])
+        mean_sq = np.maximum(0.0, (csum[k:] - csum[:-k]) / float(win * channels))
+        rms = np.sqrt(mean_sq).astype(np.float32)
+        centers = np.arange(0, n_hops - k + 1, dtype=np.int64) * hop + (win // 2)
+        return rms, centers
 
     csum = np.empty(n_frames + 1, dtype=np.float64)
     csum[0] = 0.0
-    np.cumsum(sq, out=csum[1:])
+    chunk_frames = 65536
+    acc = 0.0
+    for start in range(0, n_frames, chunk_frames):
+        end = min(n_frames, start + chunk_frames)
+        blk = samples[start:end]
+        sq = (
+            np.square(blk).astype(np.float64)
+            if blk.ndim == 1
+            else np.mean(np.square(blk), axis=1, dtype=np.float64)
+        )
+        np.cumsum(sq, out=csum[start + 1 : end + 1])
+        if acc != 0.0:
+            csum[start + 1 : end + 1] += acc
+        acc = float(csum[end])
 
     starts = np.arange(0, n_frames - win + 1, hop, dtype=np.int64)
     if starts.size == 0:
@@ -111,20 +140,19 @@ def detect_trailing_silence_cut(
     """
     Return the frame index where audible outgoing audio ends (Gap Killer Fall).
 
-    Scans backward in 10 ms blocks using peak amplitude so quiet reverb tails are
+    Scans backward in L1-friendly blocks using peak amplitude so quiet reverb tails are
     preserved down to ``cfg.trim_fall_db`` while dead digital silence is removed.
     In ``peak_relative`` mode, lowers the silence floor proportionally on quieter
     or volume-normalized tracks (clamped at -64 dBFS) so soft ballad endings aren't
     chopped prematurely.
     """
-    n_frames = tail_samples.shape[0]
+    n_frames = int(tail_samples.shape[0])
     if not cfg.trim_fall_enabled or n_frames == 0:
         return n_frames
 
-    peaks = _mono_abs_peak(tail_samples)
     abs_thresh = db_to_linear(cfg.trim_fall_db)
     if cfg.level_reference == "peak_relative":
-        tail_peak = float(np.max(peaks))
+        tail_peak = _array_peak(tail_samples)
         if tail_peak > _MIN_LINEAR:
             threshold = max(db_to_linear(-64.0), min(abs_thresh, tail_peak * abs_thresh))
         else:
@@ -132,17 +160,16 @@ def detect_trailing_silence_cut(
     else:
         threshold = abs_thresh
 
-    block = max(1, int(round(sample_rate * 0.010)))  # 10 ms blocks
+    block = max(1, int(round(sample_rate * 0.100)))  # 100 ms L1-friendly blocks
     n_blocks = math.ceil(n_frames / block)
 
     for b in range(n_blocks - 1, -1, -1):
         start = b * block
         end = min(n_frames, start + block)
-        if float(np.max(peaks[start:end])) >= threshold:
-            # Fine-grain scan backward inside this 10 ms block to exact last audible frame
-            above = np.flatnonzero(peaks[start:end] >= threshold)
+        chunk = tail_samples[start:end]
+        if _array_peak(chunk) >= threshold:
+            above = np.flatnonzero(_mono_abs_peak(chunk) >= threshold)
             last_audible = start + int(above[-1]) + 1
-            # Keep a tiny smooth_ms pad if available so micro-ramp-out stays smooth
             pad = int(round(sample_rate * (cfg.smooth_ms / 1000.0)))
             return min(n_frames, last_audible + pad)
 
@@ -156,7 +183,7 @@ _INTRO_GUARD_MIN_MS = 250.0
 
 
 def _first_sustained_frame(
-    peaks: npt.NDArray[np.float32], floor: float, min_frames: int
+    samples: npt.NDArray[np.float32], floor: float, min_frames: int
 ) -> int | None:
     """
     Return the start of the first run that stays above ``floor`` for ``min_frames``.
@@ -164,13 +191,15 @@ def _first_sustained_frame(
     Uses ~10 ms peak blocks so waveform zero-crossings and short dips don't break a run.
     """
     block = max(1, min_frames // 25)  # ~10 ms at the 250 ms default
-    n_blocks = peaks.shape[0] // block
+    n_blocks = int(samples.shape[0]) // block
     if n_blocks == 0:
         return None
-    block_peaks = peaks[: n_blocks * block].reshape(n_blocks, block).max(axis=1)
+    channels = 1 if samples.ndim == 1 else int(samples.shape[1])
+    blocks = samples[: n_blocks * block].reshape(n_blocks, block * channels)
+    block_peaks = np.maximum(-blocks.min(axis=1), blocks.max(axis=1))
     need = max(1, math.ceil(min_frames / block))
     run = 0
-    for i, loud in enumerate(block_peaks >= floor):
+    for i, loud in enumerate((block_peaks >= floor).tolist()):
         run = run + 1 if loud else 0
         if run >= need:
             return (i - need + 1) * block
@@ -189,12 +218,11 @@ def analyze_incoming_head(
     Uses peak-relative clamping in ``peak_relative`` mode so quiet acoustic intros on
     volume-normalized tracks aren't accidentally clipped.
     """
-    n_frames = head_samples.shape[0]
+    n_frames = int(head_samples.shape[0])
     if n_frames == 0:
         return 0.0, -120.0
 
-    peaks = _mono_abs_peak(head_samples)
-    head_peak = float(np.max(peaks))
+    head_peak = _array_peak(head_samples)
     head_peak_db = linear_to_db(head_peak)
 
     if not cfg.trim_rise_enabled or cfg.max_in_trim_sec <= 0.0:
@@ -210,16 +238,23 @@ def analyze_incoming_head(
         threshold = abs_thresh
 
     max_trim_frames = min(n_frames, int(round(sample_rate * cfg.max_in_trim_sec)))
-    above = np.flatnonzero(peaks[:max_trim_frames] >= threshold)
-    if above.size == 0:
+    block = max(1, int(round(sample_rate * 0.100)))
+    first_audible: int | None = None
+    for start in range(0, max_trim_frames, block):
+        end = min(max_trim_frames, start + block)
+        chunk = head_samples[start:end]
+        if _array_peak(chunk) >= threshold:
+            above = np.flatnonzero(_mono_abs_peak(chunk) >= threshold)
+            first_audible = start + int(above[0])
+            break
+
+    if first_audible is None:
         # Entire inspected prefix stayed below threshold (e.g. long ambient intro):
         # if it's truly dead digital silence (<-55 dBFS), trim up to max_in_trim_sec;
         # if there is audible soft music in it, don't chop the intro!
         if head_peak < db_to_linear(-55.0):
             return max_trim_frames / sample_rate, head_peak_db
         return 0.0, head_peak_db
-
-    first_audible = int(above[0])
 
     # Intro guard: a soft intro (guitar, pad, piano) can sit below the threshold and then
     # get mistaken for silence once a loud first hit raises it. If anything before the
@@ -228,7 +263,7 @@ def analyze_incoming_head(
     guard_frames = max(1, int(round(sample_rate * (_INTRO_GUARD_MIN_MS / 1000.0))))
     if first_audible >= guard_frames:
         sustained = _first_sustained_frame(
-            peaks[:first_audible], db_to_linear(_INTRO_GUARD_FLOOR_DB), guard_frames
+            head_samples[:first_audible], db_to_linear(_INTRO_GUARD_FLOOR_DB), guard_frames
         )
         if sustained is not None:
             first_audible = sustained
@@ -394,11 +429,23 @@ def build_fade_out_curve(
         return gain
 
     hold_frames = num_frames - fade_frames
-    u = np.linspace(0.0, 1.0, fade_frames, dtype=np.float32)
-    ramp = end_lvl + (1.0 - end_lvl) * np.power(1.0 - u, curve_exp, dtype=np.float32)
+    if curve_exp == 1.0:
+        ramp = np.linspace(1.0, end_lvl, fade_frames, dtype=np.float32)
+    else:
+        ramp = np.linspace(1.0, 0.0, fade_frames, dtype=np.float32)
+        if curve_exp == 2.0:
+            ramp *= ramp
+        else:
+            np.power(ramp, np.float32(curve_exp), out=ramp)
+        if end_lvl > 0.0:
+            ramp *= np.float32(1.0 - end_lvl)
+            ramp += np.float32(end_lvl)
 
     if hold_frames > 0:
-        return np.concatenate([np.ones(hold_frames, dtype=np.float32), ramp])
+        out = np.empty(num_frames, dtype=np.float32)
+        out[:hold_frames] = 1.0
+        out[hold_frames:] = ramp
+        return out
     return ramp
 
 
@@ -431,17 +478,33 @@ def build_fade_in_curve(
             gain[:smooth_n] = np.linspace(0.0, 1.0, smooth_n, dtype=np.float32)
         return gain
 
-    u = np.linspace(0.0, 1.0, fade_frames, dtype=np.float32)
-    ramp = start_lvl + (1.0 - start_lvl) * np.power(u, curve_exp, dtype=np.float32)
+    if curve_exp == 1.0:
+        ramp = np.linspace(start_lvl, 1.0, fade_frames, dtype=np.float32)
+    else:
+        ramp = np.linspace(0.0, 1.0, fade_frames, dtype=np.float32)
+        if curve_exp == 2.0:
+            ramp *= ramp
+        else:
+            np.power(ramp, np.float32(curve_exp), out=ramp)
+        if start_lvl > 0.0:
+            ramp *= np.float32(1.0 - start_lvl)
+            ramp += np.float32(start_lvl)
 
     tail_frames = num_frames - fade_frames
     if tail_frames > 0:
-        return np.concatenate([ramp, np.ones(tail_frames, dtype=np.float32)])
+        out = np.empty(num_frames, dtype=np.float32)
+        out[:fade_frames] = ramp
+        out[fade_frames:] = 1.0
+        return out
     return ramp
 
 
 def soft_limit(
-    samples: npt.NDArray[np.float32], knee: float = 0.95, ceiling: float = 0.999
+    samples: npt.NDArray[np.float32],
+    knee: float = 0.95,
+    ceiling: float = 0.999,
+    *,
+    in_place: bool = False,
 ) -> npt.NDArray[np.float32]:
     """
     Transparent soft-clipper: identity below ``knee``, smooth tanh roll-off in ``[knee, ceiling]``.
@@ -449,13 +512,16 @@ def soft_limit(
     Prevents harsh digital clipping and inter-sample overs if an incoming transient
     hits during an overlap while keeping audio below ``knee`` bit-transparent.
     """
-    abs_x = np.abs(samples)
-    if float(np.max(abs_x)) <= knee if samples.size else True:
+    if samples.size == 0 or _array_peak(samples) <= knee:
         return samples
-    headroom = ceiling - knee
-    excess = np.maximum(0.0, abs_x - knee)
-    limited = knee + headroom * np.tanh(excess / headroom)
-    return np.where(abs_x > knee, np.sign(samples) * limited, samples).astype(np.float32)
+    out = samples if in_place else samples.copy()
+    mask = (out > knee) | (out < -knee)
+    hot = out[mask]
+    knee32 = np.float32(knee)
+    headroom32 = np.float32(ceiling - knee)
+    limited = knee32 + headroom32 * np.tanh((np.abs(hot) - knee32) / headroom32)
+    out[mask] = np.copysign(limited, hot)
+    return out
 
 
 def apply_micro_ramp_out(
@@ -499,9 +565,10 @@ def mix_overlap_slice(
     use_soft_clip: bool = True,
 ) -> npt.NDArray[np.float32]:
     """Blend one aligned chunk of the overlap using precomputed gain slices."""
-    mixed = out_overlap * out_gain[:, np.newaxis] + in_overlap * in_gain[:, np.newaxis]
+    mixed = np.multiply(out_overlap, out_gain[:, np.newaxis])
+    mixed += in_overlap * in_gain[:, np.newaxis]
     if use_soft_clip:
-        mixed = soft_limit(mixed)
+        soft_limit(mixed, in_place=True)
     return mixed.astype(np.float32, copy=False)
 
 
